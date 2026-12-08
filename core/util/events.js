@@ -10,6 +10,8 @@
  * Cross-browser event and position routines
  */
 
+import { isTouchDevice } from './browser.js';
+
 export function getPointerEvent(e) {
     return e.changedTouches ? e.changedTouches[0] : e.touches ? e.touches[0] : e;
 }
@@ -22,6 +24,7 @@ export function stopEvent(e) {
 // Emulate Element.setCapture() when not supported
 let _captureRecursion = false;
 let _elementForUnflushedEvents = null;
+let _onCaptureCancel = null;
 document.captureElement = null;
 function _captureProxy(e) {
     // Recursion protection as we'll see our own event
@@ -58,18 +61,27 @@ function _capturedElemChanged() {
     proxyElem.style.cursor = window.getComputedStyle(document.captureElement).cursor;
 }
 
+function _cancelCapture() {
+    const onCancel = _onCaptureCancel;
+    releaseCapture();
+    onCancel?.();
+}
+
+function _captureVisibilityChanged() {
+    if (document.hidden) _cancelCapture();
+}
+
 const _captureObserver = new MutationObserver(_capturedElemChanged);
 
-export function setCapture(target) {
+export function setCapture(target, onCancel) {
+    // Release any previous capture before moving it to a new target.
+    releaseCapture();
     if (target.setCapture) {
 
         target.setCapture();
         document.captureElement = target;
+        window.addEventListener('mouseup', releaseCapture);
     } else {
-        // Release any existing capture in case this method is
-        // called multiple times without coordination
-        releaseCapture();
-
         let proxyElem = document.getElementById("noVNC_mouse_capture_elem");
 
         if (proxyElem === null) {
@@ -83,13 +95,6 @@ export function setCapture(target) {
             proxyElem.style.zIndex = 10000;
             proxyElem.style.display = "none";
             document.body.appendChild(proxyElem);
-
-            // This is to make sure callers don't get confused by having
-            // our blocking element as the target
-            proxyElem.addEventListener('contextmenu', _captureProxy);
-
-            proxyElem.addEventListener('mousemove', _captureProxy);
-            proxyElem.addEventListener('mouseup', _captureProxy);
         }
 
         document.captureElement = target;
@@ -98,26 +103,32 @@ export function setCapture(target) {
         _captureObserver.observe(target, {attributes: true});
         _capturedElemChanged();
 
-        proxyElem.style.display = "";
+        // Mobile browsers can lose the matching mouseup. Keep the proxy
+        // out of touch hit-testing so the next tap reaches the real control.
+        proxyElem.style.display = isTouchDevice ? "none" : "";
 
-        // We listen to events on window in order to keep tracking if it
-        // happens to leave the viewport
-        window.addEventListener('mousemove', _captureProxy);
-        window.addEventListener('mouseup', _captureProxy);
+        window.addEventListener('mousemove', _captureProxy, true);
+        window.addEventListener('mouseup', _captureProxy, true);
+        window.addEventListener('contextmenu', _captureProxy, true);
     }
+    _onCaptureCancel = onCancel;
+    window.addEventListener('blur', _cancelCapture);
+    window.addEventListener('pagehide', _cancelCapture);
+    window.addEventListener('pointercancel', _cancelCapture, true);
+    window.addEventListener('touchstart', _cancelCapture, { capture: true, passive: true });
+    document.addEventListener('visibilitychange', _captureVisibilityChanged);
 }
 
 export function releaseCapture() {
+    if (!document.captureElement) return;
+    _onCaptureCancel = null;
     if (document.releaseCapture) {
 
         document.releaseCapture();
         document.captureElement = null;
+        window.removeEventListener('mouseup', releaseCapture);
 
     } else {
-        if (!document.captureElement) {
-            return;
-        }
-
         // There might be events already queued. The event proxy needs
         // access to the captured element for these queued events.
         // E.g. contextmenu (right-click) in Microsoft Edge
@@ -132,7 +143,13 @@ export function releaseCapture() {
         const proxyElem = document.getElementById("noVNC_mouse_capture_elem");
         proxyElem.style.display = "none";
 
-        window.removeEventListener('mousemove', _captureProxy);
-        window.removeEventListener('mouseup', _captureProxy);
+        window.removeEventListener('mousemove', _captureProxy, true);
+        window.removeEventListener('mouseup', _captureProxy, true);
+        window.removeEventListener('contextmenu', _captureProxy, true);
     }
+    window.removeEventListener('blur', _cancelCapture);
+    window.removeEventListener('pagehide', _cancelCapture);
+    window.removeEventListener('pointercancel', _cancelCapture, true);
+    window.removeEventListener('touchstart', _cancelCapture, true);
+    document.removeEventListener('visibilitychange', _captureVisibilityChanged);
 }

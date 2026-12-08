@@ -79,34 +79,58 @@ describe('Local input method', function () {
     describe('keyboard focus', function () {
         let container;
         let canvas;
-        let floatingButton;
+        let mobileInput;
+        let toolbarInput;
+        let mobileKeys;
+        let previousViewport;
         let previousConnected;
 
         beforeEach(function () {
             previousConnected = UI.connected;
+            previousViewport = UI.fullViewport;
             UI.connected = true;
+            UI.fullViewport = { w: 0, h: 0 };
+            UI.mobileKeyboardOpen = false;
             container = document.createElement('div');
             container.id = 'noVNC_container';
             canvas = document.createElement('canvas');
             canvas.tabIndex = -1;
-            floatingButton = document.createElement('button');
-            floatingButton.id = 'noVNC_floating_keyboard';
-            document.body.append(container, floatingButton);
+            mobileInput = document.createElement('textarea');
+            mobileInput.id = 'noVNC_floating_keyboard';
+            mobileInput.inputMode = 'text';
+            toolbarInput = document.createElement('textarea');
+            toolbarInput.id = 'noVNC_toolbar_keyboardinput';
+            toolbarInput.inputMode = 'text';
+            mobileKeys = document.createElement('div');
+            mobileKeys.id = 'noVNC_mobile_keys';
+            document.body.append(container, toolbarInput, mobileInput, mobileKeys);
             container.append(canvas);
             UI.rfb.focus = () => canvas.focus();
-            UI.rfb.textCursor = true;
-            input.addEventListener('focus', UI.onKeyboardInputFocus);
-            input.addEventListener('blur', UI.onKeyboardInputBlur);
-            input.addEventListener('input', UI.keyInput);
+            UI.rfb.clickTextCursor = sinon.stub().returns(null);
+            UI.rfb.setViewInset = sinon.stub();
+            for (const editor of [input, mobileInput, toolbarInput]) {
+                editor.addEventListener('focus', UI.onKeyboardInputFocus);
+                editor.addEventListener('blur', UI.onKeyboardInputBlur);
+                editor.addEventListener('input', UI.keyInput);
+            }
             keyboardButton.addEventListener('click', UI.toggleVirtualKeyboard);
+            for (const editor of [mobileInput, toolbarInput]) {
+                editor.addEventListener('click', UI.mobileKeyboardClick);
+            }
             UI.addImeInputHandlers();
         });
 
         afterEach(function () {
+            mobileInput.blur();
+            toolbarInput.blur();
             UI.connected = previousConnected;
-            document.documentElement.classList.remove('noVNC_ime_input');
+            UI.fullViewport = previousViewport;
+            UI.mobileKeyboardOpen = false;
+            document.documentElement.classList.remove('noVNC_ime_input', 'noVNC_keyboard_open');
             container.remove();
-            floatingButton.remove();
+            mobileInput.remove();
+            toolbarInput.remove();
+            mobileKeys.remove();
         });
 
         it('should compose from the remote screen with the keyboard button unselected', function () {
@@ -140,18 +164,197 @@ describe('Local input method', function () {
         it('should restore local input when the on-screen keyboard closes', function () {
             if (!isTouchDevice) this.skip();
             UI.updateImeInput();
-            expect(floatingButton.hidden).to.equal(false);
+            expect(mobileInput.hidden).to.equal(false);
             keyboardButton.click();
-            expect(document.activeElement).to.equal(input);
-            expect(input.inputMode).to.equal('text');
-            expect(keyboardButton.classList.contains('noVNC_selected')).to.equal(true);
-            expect(floatingButton.hidden).to.equal(true);
+            expect(document.activeElement).to.equal(toolbarInput);
+            expect(toolbarInput.inputMode).to.equal('text');
+            // The viewport event reports the keyboard open after focusing.
+            UI.mobileKeyboardOpen = true;
+            UI.updateFloatingKeyboard();
+            expect(mobileInput.hidden).to.equal(true);
+            expect(toolbarInput.hidden).to.equal(false);
 
             keyboardButton.click();
             expect(document.activeElement).to.equal(input);
             expect(input.inputMode).to.equal('none');
             expect(keyboardButton.classList.contains('noVNC_selected')).to.equal(false);
-            expect(floatingButton.hidden).to.equal(false);
+            expect(mobileInput.hidden).to.equal(false);
+        });
+
+        it('should keep the floating editor visible and focused while the keyboard is open', function () {
+            if (!isTouchDevice) this.skip();
+            UI.updateFloatingKeyboard();
+            mobileInput.focus();
+            UI.mobileKeyboardOpen = true;
+            UI.updateFloatingKeyboard();
+            expect(mobileInput.hidden).to.equal(false);
+            expect(toolbarInput.hidden).to.equal(true);
+            expect(document.activeElement).to.equal(mobileInput);
+        });
+
+        it('should let native taps focus the editors without canceling the touch', function () {
+            if (!isTouchDevice) this.skip();
+            UI.updateFloatingKeyboard();
+            for (const editor of [mobileInput, toolbarInput]) {
+                expect(editor.hidden).to.equal(false);
+                const touch = new Event('touchend', { bubbles: true, cancelable: true });
+                editor.dispatchEvent(touch);
+                expect(touch.defaultPrevented).to.equal(false);
+                editor.focus();
+                editor.click();
+                expect(document.activeElement).to.equal(editor);
+            }
+            expect(UI.rfb.clickTextCursor).to.have.been.calledOnce;
+        });
+
+        it('should reset the Android input buffer without dropping keyboard focus', function () {
+            if (!isTouchDevice) this.skip();
+            const platform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+            Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Linux' });
+            try {
+                mobileInput.focus();
+                mobileInput.value = '';
+                mobileInput.dispatchEvent(new Event('input'));
+                expect(mobileInput.value).to.equal(UI.lastKeyboardinput);
+                expect(document.activeElement).to.equal(mobileInput);
+            } finally {
+                if (platform) Object.defineProperty(navigator, 'platform', platform);
+                else delete navigator.platform;
+            }
+        });
+
+        it('should open during reconnect and discard input composed before the connection returns', function () {
+            if (!isTouchDevice) this.skip();
+            const rfb = UI.rfb;
+            const { inhibitReconnect, reconnectAttempts } = UI;
+            UI.getSetting.withArgs('view_only').returns(false);
+            try {
+                UI.connected = false;
+                UI.rfb = undefined;
+                UI.inhibitReconnect = false;
+                UI.reconnectAttempts = 1;
+                UI.updateFloatingKeyboard();
+                expect(mobileInput.hidden).to.equal(false);
+                mobileInput.focus();
+                expect(document.activeElement).to.equal(mobileInput);
+
+                mobileInput.value += 'a';
+                mobileInput.dispatchEvent(new Event('input'));
+                mobileInput.dispatchEvent(new CompositionEvent('compositionstart'));
+                mobileInput.value += '你';
+
+                UI.rfb = rfb;
+                UI.connected = true;
+                UI.updateImeInput();
+                expect(document.activeElement).to.equal(mobileInput);
+                expect(rfb.focusOnClick).to.equal(false);
+                mobileInput.dispatchEvent(new CompositionEvent('compositionend', { data: '你' }));
+                mobileInput.dispatchEvent(new Event('input'));
+                expect(sends).to.be.empty;
+
+                mobileInput.value += 'b';
+                mobileInput.setSelectionRange(mobileInput.value.length, mobileInput.value.length);
+                mobileInput.dispatchEvent(new Event('input'));
+                expect(sentKeysyms()).to.deep.equal(symbols('b'));
+            } finally {
+                UI.rfb = rfb;
+                UI.inhibitReconnect = inhibitReconnect;
+                UI.reconnectAttempts = reconnectAttempts;
+            }
+        });
+
+        it('should leave the focused editor enabled from the first reconnect attempt', function () {
+            if (!isTouchDevice) this.skip();
+            const sandbox = sinon.createSandbox();
+            const { inhibitReconnect, reconnectAttempts, reconnectCallback } = UI;
+            const update = UI.updateFloatingKeyboard;
+            const visibility = [];
+            sandbox.stub(UI, 'hideClipboardNotice');
+            sandbox.stub(UI, 'showStatus');
+            sandbox.stub(UI, 'updateLine');
+            sandbox.stub(UI, 'updateVisualState').callsFake(update);
+            sandbox.stub(UI, 'updateFloatingKeyboard').callsFake(() => {
+                update();
+                visibility.push([mobileInput.hidden, toolbarInput.disabled]);
+            });
+            UI.getSetting.withArgs('reconnect').returns(true);
+            UI.getSetting.withArgs('reconnect_delay').returns(1000);
+            UI.getSetting.withArgs('view_only').returns(false);
+            try {
+                UI.inhibitReconnect = false;
+                UI.reconnectAttempts = 0;
+                mobileInput.focus();
+
+                UI.disconnectFinished({ detail: { clean: false } });
+
+                expect(UI.reconnectAttempts).to.equal(1);
+                expect(visibility).to.deep.equal([[false, false]]);
+                expect(document.activeElement).to.equal(mobileInput);
+            } finally {
+                clearTimeout(UI.reconnectCallback);
+                Object.assign(UI, { inhibitReconnect, reconnectAttempts, reconnectCallback });
+                sandbox.restore();
+            }
+        });
+
+        it('should send the mobile editing shortcuts with Control released after each key', function () {
+            const shortcuts = { selectAll: 'a', cut: 'x', copy: 'c', paste: 'v' };
+            for (const [action, character] of Object.entries(shortcuts)) {
+                const button = document.createElement('button');
+                button.dataset.key = action;
+                mobileKeys.append(button);
+                UI.mobileKeyClick({ target: button });
+                expect(sends.splice(0).map(([keysym, code, down]) => [keysym, code, down])).to.deep.equal([
+                    [KeyTable.XK_Control_L, 'ControlLeft', true],
+                    [keysyms.lookup(character.codePointAt(0)), 'Key' + character.toUpperCase(), undefined],
+                    [KeyTable.XK_Control_L, 'ControlLeft', false],
+                ]);
+            }
+        });
+
+        describe('Apple spacebar trackpad', function () {
+            let platform;
+
+            beforeEach(function () {
+                if (!isTouchDevice) this.skip();
+                platform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+                Object.defineProperty(navigator, 'platform', { configurable: true, value: 'iPhone' });
+                mobileInput.focus();
+                UI.mobileKeyboardOpen = true;
+            });
+
+            afterEach(function () {
+                if (platform) Object.defineProperty(navigator, 'platform', platform);
+                else delete navigator.platform;
+            });
+
+            it('should send horizontal and vertical movement from a caret change', function () {
+                const first = mobileInput.selectionStart;
+                const stride = mobileInput.value.indexOf('\n') + 1;
+                mobileInput.setSelectionRange(first + 2, first + 2);
+                clock.tick(60);
+                mobileInput.setSelectionRange(first + stride + 1, first + stride + 1);
+                clock.tick(60);
+
+                expect(sentKeysyms()).to.deep.equal([
+                    KeyTable.XK_Right, KeyTable.XK_Right, KeyTable.XK_Down, KeyTable.XK_Left,
+                ]);
+            });
+
+            it('should type and delete at the moved caret without sending the placeholder text', function () {
+                const position = mobileInput.selectionStart - 2;
+                mobileInput.setSelectionRange(position, position);
+                UI.syncMobileCaret();
+                mobileInput.setRangeText('字', position, position, 'end');
+                UI.keyInput({ target: mobileInput });
+                clock.tick(UI.pacedKeyDelay);
+                mobileInput.setRangeText('', position, position + 1, 'end');
+                UI.keyInput({ target: mobileInput });
+
+                expect(sentKeysyms()).to.deep.equal([
+                    KeyTable.XK_Left, KeyTable.XK_Left, ...symbols('字'), KeyTable.XK_BackSpace,
+                ]);
+            });
         });
     });
 

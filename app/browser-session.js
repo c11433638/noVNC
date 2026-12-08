@@ -12,7 +12,11 @@ async function request(endpoint, data) {
         cache: 'no-store',
         signal: AbortSignal.timeout(10000),
     });
-    if (!response.ok) throw new Error('Browser session request failed: ' + response.status);
+    if (!response.ok) {
+        const error = new Error('Browser session request failed: ' + response.status);
+        error.status = response.status;
+        throw error;
+    }
     return await response.json();
 }
 

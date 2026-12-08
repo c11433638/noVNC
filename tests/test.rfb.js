@@ -3967,6 +3967,34 @@ describe('Remote Frame Buffer protocol client', function () {
             expect(client._sock).to.have.sent(expected);
         });
 
+        it('should check that the server can still respond after resume', function () {
+            client._supportsFence = true;
+            const socket = client._sock._websocket;
+            const disconnected = sinon.spy();
+            client.addEventListener('disconnect', disconnected);
+
+            function reply(request) {
+                request[4] &= 0x7f; // Clear the Request bit.
+                socket._receiveData(request);
+            }
+
+            client.checkConnection();
+            const firstRequest = socket._getSentData();
+            client.cancelConnectionCheck();
+            client.checkConnection();
+            const secondRequest = socket._getSentData();
+            reply(firstRequest);
+            expect(client._connectionCheckTimer).to.not.equal(null);
+            reply(secondRequest);
+            clock.tick(5000);
+            expect(disconnected).to.not.have.been.called;
+
+            client.checkConnection();
+            clock.tick(5000);
+            expect(disconnected).to.have.been.calledOnce;
+            expect(disconnected.firstCall.args[0].detail.clean).to.equal(false);
+        });
+
         it('should enable continuous updates on first EndOfContinousUpdates', function () {
             let esock = new Websock();
             let ews = new FakeWebSocket();
@@ -4135,6 +4163,15 @@ describe('Remote Frame Buffer protocol client', function () {
                 sendMouseMoveEvent(50, 70, 0x0, client);
                 expect(pointerEvent).to.have.been.calledOnceWith(client._sock,
                                                                  50, 70, 0x0);
+            });
+
+            it('should release a captured mouse button when the gesture is interrupted', function () {
+                sendMouseButtonEvent(10, 10, true, 0x1, client);
+                pointerEvent.resetHistory();
+                window.dispatchEvent(new Event('blur'));
+
+                expect(document.captureElement).to.equal(null);
+                expect(pointerEvent).to.have.been.calledOnceWith(client._sock, 10, 10, 0);
             });
 
             it('should handle click and drag', function () {

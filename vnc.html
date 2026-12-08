@@ -42,7 +42,7 @@
     <!-- Locally modified files carry a version, as the HTTPS proxy makes
          browsers cache scripts and styles for hours. Bump it (here and in
          the import map below) whenever these files change. -->
-    <link rel="stylesheet" href="app/styles/base.css?v=20261119b">
+    <link rel="stylesheet" href="app/styles/base.css?v=20261209b">
     <link rel="stylesheet" href="app/styles/input.css">
 
     <!-- Images that will later appear via CSS -->
@@ -53,12 +53,13 @@
     <script type="importmap" data-cfasync="false">
     {
         "imports": {
-            "./app/ui.js": "./app/ui.js?v=20261119c",
-            "./app/browser-session.js": "./app/browser-session.js?v=20261014b",
+            "./app/ui.js": "./app/ui.js?v=20261209b",
+            "./app/browser-session.js": "./app/browser-session.js?v=20261203a",
             "./app/file-transfer.js": "./app/file-transfer.js?v=20261119b",
             "./app/localization.js": "./app/localization.js?v=20261008b",
-            "./core/input/keyboard.js": "./core/input/keyboard.js?v=20261119c",
-            "./core/rfb.js": "./core/rfb.js?v=20261119c",
+            "./core/input/keyboard.js": "./core/input/keyboard.js?v=20261203d",
+            "./core/util/events.js": "./core/util/events.js?v=20261203d",
+            "./core/rfb.js": "./core/rfb.js?v=20261203c",
             "./core/encodings.js": "./core/encodings.js?v=20261110a"
         }
     }
@@ -145,8 +146,13 @@
                 title="Move/Drag viewport">
 
             <!--noVNC touch device only buttons-->
-            <input type="image" alt="Keyboard" src="app/images/keyboard.svg"
-                   id="noVNC_keyboard_button" class="noVNC_button" title="Show keyboard">
+            <div id="noVNC_keyboard_control">
+                <input type="image" alt="Keyboard" src="app/images/keyboard.svg"
+                       id="noVNC_keyboard_button" class="noVNC_button" title="Show keyboard">
+                <textarea id="noVNC_toolbar_keyboardinput" class="noVNC_native_keyboardinput"
+                    aria-label="Show keyboard" inputmode="text" wrap="off" tabindex="-1"
+                    autocapitalize="off" autocomplete="off" spellcheck="false" disabled></textarea>
+            </div>
 
             <!-- Extra manual keys -->
             <input type="image" alt="Extra keys" src="app/images/toggleextrakeys.svg"
@@ -526,11 +532,16 @@
         <button type="button" id="noVNC_clipboard_notice_close" aria-label="Close">×</button>
     </div>
 
-    <input type="image" src="app/images/keyboard.svg" alt="Show keyboard"
-           id="noVNC_floating_keyboard" hidden>
+    <textarea id="noVNC_floating_keyboard" class="noVNC_native_keyboardinput"
+        aria-label="Show keyboard" inputmode="text" wrap="off"
+        autocapitalize="off" autocomplete="off" spellcheck="false" hidden></textarea>
 
     <!-- Keys missing from on-screen keyboards, shown above the keyboard -->
     <div id="noVNC_mobile_keys" translate="no">
+        <button type="button" data-key="selectAll" aria-label="Select all">Ctrl+A</button>
+        <button type="button" data-key="cut" aria-label="Cut">Ctrl+X</button>
+        <button type="button" data-key="copy" aria-label="Copy">Ctrl+C</button>
+        <button type="button" data-key="paste" aria-label="Paste">Ctrl+V</button>
         <button type="button" data-key="esc">Esc</button>
         <button type="button" data-key="tab">Tab</button>
         <button type="button" data-key="ctrl">Ctrl</button>

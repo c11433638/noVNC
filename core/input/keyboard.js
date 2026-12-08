@@ -15,8 +15,9 @@ import * as browser from "../util/browser.js";
 //
 
 export default class Keyboard {
-    constructor(target) {
+    constructor(target, textInput = target?.id === 'noVNC_keyboardinput') {
         this._target = target || null;
+        this._textInput = textInput;
 
         this._keyDownList = {};         // List of depressed keys
                                         // (even if they are happy)
@@ -115,8 +116,7 @@ export default class Keyboard {
         // IME keys must reach the browser, including keys with no keycode
         // and candidate selection keys carrying Ctrl/Alt. Some browsers do
         // not set isComposing on every event, so track composition as well.
-        const textInput = this._target &&
-                          this._target.id === 'noVNC_keyboardinput';
+        const textInput = this._textInput;
         if (textInput && (this._isComposing || e.isComposing ||
                           e.keyCode === 229)) {
             return;
@@ -262,7 +262,7 @@ export default class Keyboard {
 
     _handleKeyUp(e) {
         const code = this._getKeyCode(e);
-        if (this._target && this._target.id === 'noVNC_keyboardinput' &&
+        if (this._textInput &&
             (this._isComposing || e.isComposing || e.keyCode === 229) &&
             !(code in this._keyDownList)) {
             return;
@@ -337,6 +337,7 @@ export default class Keyboard {
         this._target.addEventListener('keyup', this._eventHandlers.keyup);
         this._target.addEventListener('compositionstart', this._eventHandlers.compositionstart);
         this._target.addEventListener('compositionend', this._eventHandlers.compositionend);
+        if (this._textInput) this._target.addEventListener('blur', this._eventHandlers.blur);
 
         // Release (key up) if window loses focus
         window.addEventListener('blur', this._eventHandlers.blur);
@@ -351,6 +352,7 @@ export default class Keyboard {
         this._target.removeEventListener('keyup', this._eventHandlers.keyup);
         this._target.removeEventListener('compositionstart', this._eventHandlers.compositionstart);
         this._target.removeEventListener('compositionend', this._eventHandlers.compositionend);
+        if (this._textInput) this._target.removeEventListener('blur', this._eventHandlers.blur);
         window.removeEventListener('blur', this._eventHandlers.blur);
 
         // Release (key up) all keys that are in a down state

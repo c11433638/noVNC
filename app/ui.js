@@ -28,7 +28,18 @@ const MAX_CACHED_CLIPBOARD_BYTES = 16 * 1024 * 1024;
 const FALLBACK_TIMEOUT = 4000;
 const RECONNECT_DELAY = 1000;
 const MAX_RECONNECT_DELAY = 30000;
+const RECONNECT_TIMEOUT = 15000;
 const LOW_BANDWIDTH_SIZE = { w: 1600, h: 900 };
+const HARDWARE_INPUT = 'noVNC_keyboardinput';
+const FLOATING_INPUT = 'noVNC_floating_keyboard';
+const TOOLBAR_INPUT = 'noVNC_toolbar_keyboardinput';
+const KEYBOARD_INPUTS = [HARDWARE_INPUT, FLOATING_INPUT, TOOLBAR_INPUT];
+const MOBILE_CARET_COLUMNS = 64;
+const MOBILE_CARET_ROWS = 11;
+const MOBILE_CARET_LINE = '_'.repeat(MOBILE_CARET_COLUMNS);
+const MOBILE_CARET_BUFFER = Array(MOBILE_CARET_ROWS).fill(MOBILE_CARET_LINE).join('\n');
+const MOBILE_CARET_CENTER = Math.floor(MOBILE_CARET_ROWS / 2) * (MOBILE_CARET_COLUMNS + 1) +
+    Math.floor(MOBILE_CARET_COLUMNS / 2);
 
 const LINGUAS = ["cs", "de", "el", "es", "fr", "hr", "hu", "it", "ja", "ko", "nl", "pl", "pt_BR", "ru", "sv", "tr", "uk", "zh_CN", "zh_TW"];
 
@@ -53,12 +64,15 @@ const UI = {
     controlbarMouseDownOffsetY: 0,
 
     lastKeyboardinput: null,
+    keyboardInputTarget: null,
     lastTouchY: null,
     smallTouchScreen: false,
     fullViewport: { w: 0, h: 0 },
     fitWindowsTimer: null,
     phoneWindowsFitted: false,
     mobileKeyboardOpen: false,
+    mobileCaretPosition: MOBILE_CARET_CENTER,
+    mobileCaretTimer: null,
     minPhoneDesktopSide: 600,
     mobileKeys: {
         esc: [KeyTable.XK_Escape, 'Escape'],
@@ -78,9 +92,16 @@ const UI = {
         alt: [KeyTable.XK_Alt_L, 'AltLeft'],
         shift: [KeyTable.XK_Shift_L, 'ShiftLeft'],
     },
+    mobileShortcuts: {
+        selectAll: [KeyTable.XK_a, 'KeyA'],
+        cut: [KeyTable.XK_x, 'KeyX'],
+        copy: [KeyTable.XK_c, 'KeyC'],
+        paste: [KeyTable.XK_v, 'KeyV'],
+    },
     defaultKeyboardinputLen: 100,
     imeComposing: false,
     imeCommitTimer: null,
+    discardMobileComposition: false,
 
     pacedKeys: [],
     pacedKeysTimer: null,
@@ -227,6 +248,7 @@ const UI = {
 
         const autoconnect = UI.getSetting('autoconnect');
         if ([true, 'true', 1, '1'].includes(autoconnect)) {
+            if (isTouchDevice && UI.getSetting('reconnect')) UI.inhibitReconnect = false;
             UI.connect();
         } else {
             // Show the connect panel on first load unless autoconnecting
@@ -375,10 +397,6 @@ const UI = {
             UI.applyResizeMode();
             if (UI.phoneDesktop()) UI.fitRemoteWindows();
         });
-        document.addEventListener('visibilitychange', () => {
-            if (!document.hidden && UI.connected) UI.fitRemoteWindows();
-        });
-
         const bar = document.getElementById('noVNC_mobile_keys');
         // Tapping a key must not take the focus from the text field,
         // which would close the on-screen keyboard
@@ -392,14 +410,18 @@ const UI = {
                 if (e.touches.length === 1) UI.lastTouchY = e.touches[0].clientY;
             }, { capture: true, passive: true });
 
-        const input = document.getElementById('noVNC_keyboardinput');
         const update = () => setTimeout(UI.updateMobileKeyboard, 0);
-        input.addEventListener('focus', update);
-        input.addEventListener('blur', update);
+        for (const id of KEYBOARD_INPUTS) {
+            const input = document.getElementById(id);
+            input.addEventListener('focus', update);
+            input.addEventListener('blur', update);
+        }
         if (window.visualViewport) {
             window.visualViewport.addEventListener('resize', UI.updateMobileKeyboard);
             window.visualViewport.addEventListener('scroll', UI.updateMobileKeyboard);
         }
+        window.addEventListener('touchstart', UI.updateFloatingKeyboard, { once: true, passive: true });
+        if (isTouchDevice) UI.updateMobileKeyboard();
     },
 
     // The on-screen keyboard covers the lower part of the page without
@@ -422,37 +444,52 @@ const UI = {
         }
 
         let visibleBottom = window.innerHeight;
+        let visibleHeight = window.innerHeight;
         if (viewport && Math.abs(viewport.scale - 1) < 0.01) {
+            visibleHeight = Math.min(visibleHeight, viewport.height);
             visibleBottom = Math.min(visibleBottom,
                                      viewport.offsetTop + viewport.height);
         }
         const covered = Math.max(0, full.h - visibleBottom);
-        const open = focused && UI.connected && covered > 80;
+        const open = focused && !document.hidden && full.h - visibleHeight > 80;
+        const wasOpen = UI.mobileKeyboardOpen;
+        UI.mobileKeyboardOpen = open;
+        document.documentElement.classList.toggle('noVNC_keyboard_open', open);
+        if (open && !wasOpen) UI.pinMobileKeyboardCaret(document.activeElement);
 
         // Keep the session at its full size while the page is squeezed
         container.style.height = open && window.innerHeight < full.h ?
             full.h + 'px' : '';
 
-        bar.classList.toggle('noVNC_open', open);
-        if (open) bar.style.top = (visibleBottom - bar.offsetHeight) + 'px';
+        const showKeys = open && UI.connected;
+        bar.classList.toggle('noVNC_open', showKeys);
+        if (showKeys) bar.style.top = (visibleBottom - bar.offsetHeight) + 'px';
         if (UI.rfb) {
-            UI.rfb.setViewInset(open ? covered + bar.offsetHeight : 0,
-                                open && !UI.mobileKeyboardOpen ? UI.lastTouchY : null);
+            UI.rfb.setViewInset(showKeys ? covered + bar.offsetHeight : 0,
+                                showKeys && !wasOpen ? UI.lastTouchY : null);
         }
-        if (!open && UI.mobileKeyboardOpen) {
-            UI.releaseStickyKeys();
-            if (focused) UI.hideVirtualKeyboard();
-        }
-        UI.mobileKeyboardOpen = open;
+        if (!open && wasOpen) UI.releaseStickyKeys();
+        document.getElementById('noVNC_keyboard_button')
+            .classList.toggle('noVNC_selected', open);
+        UI.updateFloatingKeyboard();
     },
 
     mobileKeyClick(event) {
         const button = event.target.closest('button');
-        if (!button || !UI.rfb) return;
+        if (!button) return;
         const name = button.dataset.key;
 
         if (name === 'hide') {
             UI.hideVirtualKeyboard();
+            return;
+        }
+        if (!UI.connected || !UI.rfb || UI.rfb.viewOnly) return;
+        if (name in UI.mobileShortcuts) {
+            UI.releaseStickyKeys();
+            const [keysym, code] = UI.mobileStickyKeys.ctrl;
+            UI.keyEvent(keysym, code, true);
+            UI.sendKeyPaced(...UI.mobileShortcuts[name]);
+            UI.sendKeyPaced(keysym, code, false);
             return;
         }
         if (name in UI.mobileStickyKeys) {
@@ -479,23 +516,27 @@ const UI = {
     },
 
     addTouchSpecificHandlers() {
-        document.getElementById("noVNC_keyboard_button")
+        document.getElementById('noVNC_keyboard_button')
             .addEventListener('click', UI.toggleVirtualKeyboard);
-        document.getElementById('noVNC_floating_keyboard')
-            ?.addEventListener('click', UI.openFloatingKeyboard);
 
-        UI.touchKeyboard = new Keyboard(document.getElementById('noVNC_keyboardinput'));
+        UI.inputKeyboards = KEYBOARD_INPUTS.map((id) => {
+            const input = document.getElementById(id);
+            input.addEventListener('input', UI.keyInput);
+            input.addEventListener('focus', UI.onKeyboardInputFocus);
+            input.addEventListener('blur', UI.onKeyboardInputBlur);
+            if (UI.isMobileKeyboardInput(input)) {
+                input.addEventListener('click', UI.mobileKeyboardClick);
+                input.addEventListener('beforeinput', UI.syncMobileCaret);
+                input.addEventListener('select', UI.syncMobileCaret);
+            }
+            const keyboard = new Keyboard(input, true);
+            keyboard.onkeyevent = UI.keyEvent;
+            keyboard.grab();
+            return keyboard;
+        });
         UI.updateMacShortcuts();
-        UI.touchKeyboard.onkeyevent = UI.keyEvent;
-        UI.touchKeyboard.grab();
-        document.getElementById("noVNC_keyboardinput")
-            .addEventListener('input', UI.keyInput);
-        document.getElementById("noVNC_keyboardinput")
-            .addEventListener('focus', UI.onKeyboardInputFocus);
-        document.getElementById("noVNC_keyboardinput")
-            .addEventListener('blur', UI.onKeyboardInputBlur);
-        document.getElementById("noVNC_keyboardinput")
-            .addEventListener('submit', () => false);
+
+        document.addEventListener('selectionchange', UI.syncMobileCaret);
 
         document.documentElement
             .addEventListener('mousedown', UI.keepVirtualKeyboard, true);
@@ -519,15 +560,19 @@ const UI = {
         document.getElementById("noVNC_control_bar_handle")
             .addEventListener('touchend', UI.controlbarHandleMouseUp);
         document.getElementById("noVNC_control_bar_handle")
+            .addEventListener('touchcancel', UI.cancelControlbarDrag);
+        document.getElementById("noVNC_control_bar_handle")
             .addEventListener('touchmove', UI.dragControlbarHandle);
     },
 
     addImeInputHandlers() {
-        const input = document.getElementById("noVNC_keyboardinput");
-        input.addEventListener('compositionstart', UI.imeCompositionStart);
-        input.addEventListener('compositionupdate', UI.imeCompositionUpdate);
-        input.addEventListener('compositionend', UI.imeCompositionEnd);
-        input.addEventListener('focus', UI.imeInputFocus);
+        for (const id of KEYBOARD_INPUTS) {
+            const input = document.getElementById(id);
+            input.addEventListener('compositionstart', UI.imeCompositionStart);
+            input.addEventListener('compositionupdate', UI.imeCompositionUpdate);
+            input.addEventListener('compositionend', UI.imeCompositionEnd);
+            input.addEventListener('focus', UI.imeInputFocus);
+        }
 
         // Restore IME focus before the screen handles mouse or touch input.
         document.getElementById("noVNC_container")
@@ -578,6 +623,20 @@ const UI = {
             .addEventListener('submit', UI.setCredentials);
         document.getElementById("noVNC_forget_browser")
             .addEventListener('click', UI.forgetBrowser);
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                UI.pauseMobileSession();
+            } else {
+                UI.resumeMobileSession();
+                if (UI.connected) UI.fitRemoteWindows();
+            }
+        });
+        window.addEventListener('pagehide', UI.pauseMobileSession);
+        window.addEventListener('pageshow', (event) => {
+            if (event.persisted) UI.resumeMobileSession();
+        });
+        window.addEventListener('online', UI.resumeMobileSession);
     },
 
     addClipboardHandlers() {
@@ -764,6 +823,7 @@ const UI = {
             .classList.remove('noVNC_open');
         document.getElementById('noVNC_credentials_dlg')
             .classList.remove('noVNC_open');
+        UI.updateFloatingKeyboard();
     },
 
     showStatus(text, statusType, time) {
@@ -1076,6 +1136,7 @@ const UI = {
     // out after the handle toggled it
     swallowControlbarMistap(e) {
         if (Date.now() - UI.controlbarToggledAt > 600) return;
+        if (e.target.id === 'noVNC_keyboard_button' || e.target.id === TOOLBAR_INPUT) return;
         if (document.getElementById("noVNC_control_bar_handle")
             .contains(e.target)) return;
         e.preventDefault();
@@ -1092,7 +1153,7 @@ const UI = {
 
         // Touch events have implicit capture
         if (e.type === "mousedown") {
-            setCapture(handle);
+            setCapture(handle, UI.cancelControlbarDrag);
         }
 
         UI.controlbarGrabbed = true;
@@ -1108,6 +1169,11 @@ const UI = {
         e.stopPropagation();
         UI.keepControlbar();
         UI.activateControlbar();
+    },
+
+    cancelControlbarDrag() {
+        UI.controlbarGrabbed = false;
+        UI.showControlbarHint(false);
     },
 
     toggleExpander(e) {
@@ -1569,7 +1635,7 @@ const UI = {
 
     handlePasteKeyDown(e) {
         if (e.code !== 'KeyV' || !(e.ctrlKey || e.metaKey) || e.altKey) return;
-        const onDesktop = e.target?.id === 'noVNC_keyboardinput' ||
+        const onDesktop = KEYBOARD_INPUTS.includes(e.target?.id) ||
                           e.target === document.querySelector('#noVNC_container canvas');
         if (!onDesktop || !UI.canTransferClipboardFiles()) return;
         // Only the browser's own paste action exposes copied files, so
@@ -1991,7 +2057,6 @@ const UI = {
         UI.rfb.addEventListener("clipboard", UI.clipboardReceive);
         UI.rfb.addEventListener("bell", UI.bell);
         UI.rfb.addEventListener("desktopname", UI.updateDesktopName);
-        UI.rfb.addEventListener('textcursorchange', UI.updateFloatingKeyboard);
         UI.rfb.clipViewport = UI.getSetting('view_clip');
         UI.applyDeviceMode();
         UI.updateFastMode();
@@ -2004,11 +2069,13 @@ const UI = {
         UI.updateViewOnly(); // requires UI.rfb
         UI.updateClipboard();
 
-        if (UI.fallbackURL || alternateURL) {
+        const timeout = UI.fallbackURL || alternateURL ? FALLBACK_TIMEOUT :
+            isTouchDevice && !UI.inhibitReconnect ? RECONNECT_TIMEOUT : null;
+        if (timeout !== null) {
             UI.connectionTimeout = setTimeout(() => {
                 UI.connectionTimedOut = true;
                 UI.rfb.disconnect();
-            }, FALLBACK_TIMEOUT);
+            }, timeout);
         }
     },
 
@@ -2044,7 +2111,26 @@ const UI = {
         UI.rfb.disconnect();
     },
 
+    pauseMobileSession() {
+        if (!isTouchDevice) return;
+        UI.rfb?.cancelConnectionCheck();
+        UI.resetMobileKeyboard();
+    },
+
+    resumeMobileSession() {
+        if (!isTouchDevice || document.hidden) return;
+        UI.updateFloatingKeyboard();
+        if (UI.connected) {
+            if (UI.getSetting('reconnect')) UI.rfb.checkConnection();
+            if (document.activeElement === document.body) UI.focusKeyboard();
+        } else if (!UI.rfb && UI.reconnectAttempts > 0) {
+            // Timers may have been throttled or paused while in the background.
+            UI.reconnect();
+        }
+    },
+
     reconnect() {
+        clearTimeout(UI.reconnectCallback);
         UI.reconnectCallback = null;
 
         // if reconnect has been disabled in the meantime, do nothing.
@@ -2053,6 +2139,7 @@ const UI = {
             return;
         }
 
+        if (isTouchDevice && (document.hidden || navigator.onLine === false)) return;
         UI.connect(null, UI.reconnectPassword ?? null);
     },
 
@@ -2065,6 +2152,7 @@ const UI = {
         }
 
         UI.updateVisualState('disconnected');
+        UI.resetMobileKeyboard();
 
         UI.openControlbar();
         UI.openConnectPanel();
@@ -2090,6 +2178,7 @@ const UI = {
 
         // Do this last because it can only be used on rendered elements
         UI.updateImeInput();
+        if (isTouchDevice) UI.updateMobileKeyboard();
         UI.localImageBaseline = null;
         UI.remoteCopiedSinceConnect = false;
         UI.uploadedClipboardFiles = null;
@@ -2122,19 +2211,34 @@ const UI = {
         UI.hideClipboardNotice();
         const alternateURL = UI.fallbackURL;
         UI.stopConnectionFallback();
+        const reconnect = UI.getSetting('reconnect', false) === true && !UI.inhibitReconnect;
+        const reconnectAttempts = UI.reconnectAttempts;
+        if (reconnect && !alternateURL) UI.reconnectAttempts++;
 
         UI.rfb = undefined;
-        UI.updateFloatingKeyboard();
+        const mobileInput = (alternateURL || reconnect) && UI.virtualKeyboardActive() ?
+            document.activeElement : null;
+        if (mobileInput) {
+            UI.updateMobileKeyboard();
+        } else {
+            UI.resetMobileKeyboard();
+        }
         UI.rememberPendingPassword = null;
         UI.sessionRequest = null;
         clearTimeout(UI.pacedKeysTimer);
         UI.pacedKeysTimer = null;
         UI.pacedTextPending = null;
         UI.pacedKeys = [];
-        clearTimeout(UI.imeCommitTimer);
-        UI.imeCommitTimer = null;
-        UI.imeComposing = false;
-        UI.keyboardinputReset();
+        // Keep the local editor focused through a retry. If the IME is
+        // composing, discard its commit even if it ends after reconnecting.
+        if (mobileInput && (UI.imeComposing || UI.imeCommitTimer !== null)) {
+            UI.discardMobileComposition = true;
+        } else {
+            clearTimeout(UI.imeCommitTimer);
+            UI.imeCommitTimer = null;
+            UI.imeComposing = false;
+            UI.keyboardinputReset(mobileInput ?? undefined);
+        }
         UI.hideImePreedit();
         UI.wakeLockManager.release();
         UI.updateLine();
@@ -2155,15 +2259,13 @@ const UI = {
             }
         }
         // If reconnecting is allowed process it now
-        if (UI.getSetting('reconnect', false) === true && !UI.inhibitReconnect) {
-            UI.updateVisualState('reconnecting');
-
+        if (reconnect) {
             const configured = Number(UI.getSetting('reconnect_delay'));
             const initial = Number.isFinite(configured) && configured > 0 ?
                 Math.min(Math.max(250, configured), 2147483647) : RECONNECT_DELAY;
-            const delay = Math.min(initial * 2 ** UI.reconnectAttempts,
+            const delay = Math.min(initial * 2 ** reconnectAttempts,
                                    Math.max(initial, MAX_RECONNECT_DELAY));
-            UI.reconnectAttempts++;
+            UI.updateVisualState('reconnecting');
             UI.reconnectCallback = setTimeout(UI.reconnect, delay);
             return;
         }
@@ -2212,12 +2314,14 @@ const UI = {
                 x => x.toString(16).padStart(2, '0')).join('-');
             document.getElementById('noVNC_verify_server_dlg').classList.add('noVNC_open');
             document.getElementById('noVNC_fingerprint').innerHTML = fingerprint;
+            UI.resetMobileKeyboard();
         }
     },
 
     approveServer(e) {
         e.preventDefault();
         document.getElementById('noVNC_verify_server_dlg').classList.remove('noVNC_open');
+        UI.updateFloatingKeyboard();
         UI.rfb.approveServer();
     },
 
@@ -2246,12 +2350,19 @@ const UI = {
                 if (UI.rfb !== rfb) return;
                 rfb.sendCredentials({ vncResponse: response });
                 return;
-            } catch {
+            } catch (err) {
                 if (UI.rfb !== rfb) return;
+                if (isTouchDevice && !UI.inhibitReconnect && UI.getSetting('reconnect') &&
+                    (err instanceof TypeError || err.name === 'TimeoutError' || err.status >= 500)) {
+                    UI.connectionTimedOut = true;
+                    rfb.disconnect();
+                    return;
+                }
             } finally {
                 if (UI.sessionRequest === rfb) UI.sessionRequest = null;
             }
         }
+        UI.inhibitReconnect = true;
         UI.showCredentials(e);
     },
 
@@ -2276,6 +2387,7 @@ const UI = {
         }
         document.getElementById('noVNC_credentials_dlg')
             .classList.add('noVNC_open');
+        UI.resetMobileKeyboard();
 
         setTimeout(() => document
             .getElementById(inputFocus).focus(), 100);
@@ -2622,79 +2734,114 @@ const UI = {
  *    KEYBOARD
  * ------v------*/
 
+    mobileKeyboardAvailable() {
+        if (!isTouchDevice || document.hidden) return false;
+        if (UI.connected) return !!UI.rfb && !UI.rfb.viewOnly;
+        return UI.reconnectAttempts > 0 && !UI.inhibitReconnect && !UI.getSetting('view_only') &&
+            !document.getElementById('noVNC_verify_server_dlg')?.classList.contains('noVNC_open');
+    },
+
     updateFloatingKeyboard() {
-        const button = document.getElementById('noVNC_floating_keyboard');
-        if (button) {
-            button.hidden = !isTouchDevice || !UI.connected || !UI.rfb?.textCursor ||
-                            UI.rfb.viewOnly || UI.virtualKeyboardActive();
+        const available = UI.mobileKeyboardAvailable();
+        const floating = document.getElementById(FLOATING_INPUT);
+        const toolbar = document.getElementById(TOOLBAR_INPUT);
+        if (floating) {
+            // Hiding a focused textarea also closes the native keyboard.
+            floating.hidden = !available ||
+                (UI.mobileKeyboardOpen && document.activeElement !== floating);
+        }
+        if (toolbar) {
+            toolbar.disabled = !available;
+            toolbar.hidden = UI.mobileKeyboardOpen && document.activeElement !== toolbar;
         }
     },
 
-    openFloatingKeyboard(event) {
-        if (event.currentTarget.hidden) return;
+    mobileKeyboardClick(event) {
+        const input = event.currentTarget;
+        if (document.activeElement !== input) return;
+        UI.pinMobileKeyboardCaret(input);
+        if (input.id !== FLOATING_INPUT || !UI.connected) return;
 
-        const pointer = UI.rfb?.clickTextCursor();
-        if (!pointer) return;
+        const pointer = UI.rfb.clickTextCursor();
+        if (pointer) {
+            const hardware = document.getElementById(HARDWARE_INPUT);
+            hardware.style.left = pointer.x + 'px';
+            hardware.style.top = pointer.y + 'px';
+            UI.lastTouchY = pointer.y;
+        }
+    },
 
-        const input = document.getElementById('noVNC_keyboardinput');
-        input.style.left = pointer.x + 'px';
-        input.style.top = pointer.y + 'px';
-        UI.lastTouchY = pointer.y;
-        // Safari needs focus directly in this click handler.
-        UI.showVirtualKeyboard();
+    isMobileKeyboardInput(input) {
+        return input?.id === FLOATING_INPUT || input?.id === TOOLBAR_INPUT;
     },
 
     virtualKeyboardActive() {
-        const input = document.getElementById('noVNC_keyboardinput');
-        return document.activeElement === input && input.inputMode === 'text';
+        return UI.isMobileKeyboardInput(document.activeElement);
     },
 
-    showVirtualKeyboard() {
-        if (!isTouchDevice || !UI.connected || !UI.rfb || UI.rfb.viewOnly) return;
-        if (UI.virtualKeyboardActive()) return;
-
-        const input = document.getElementById('noVNC_keyboardinput');
-        // Refocus inside the button's click handler so the browser can open
-        // the on-screen keyboard even if the IME already has focus.
-        input.blur();
-        input.inputMode = 'text';
-        input.focus({ preventScroll: true });
-
-        try {
-            const l = input.value.length;
-            // Move the caret to the end
-            input.setSelectionRange(l, l);
-        } catch (err) {
-            // setSelectionRange is undefined in Google Chrome
-        }
+    pinMobileKeyboardCaret(input) {
+        if (UI.imeComposing || UI.imeCommitTimer !== null || input.value !== UI.lastKeyboardinput) return;
+        const position = UI.mobileCaretActive(input) ? UI.mobileCaretPosition : input.value.length;
+        input.setSelectionRange(position, position);
     },
 
     hideVirtualKeyboard() {
         if (!UI.virtualKeyboardActive()) return;
 
-        document.getElementById('noVNC_keyboardinput').blur();
+        document.activeElement.blur();
         UI.focusKeyboard();
+        UI.updateMobileKeyboard();
     },
 
     toggleVirtualKeyboard() {
-        if (UI.virtualKeyboardActive()) {
+        if (UI.mobileKeyboardOpen && UI.virtualKeyboardActive()) {
             UI.hideVirtualKeyboard();
-        } else {
-            UI.showVirtualKeyboard();
+        } else if (UI.mobileKeyboardAvailable()) {
+            // Keyboard and assistive-technology activation of the toolbar
+            // button. A touch on the icon hits the textarea itself.
+            const input = document.getElementById(TOOLBAR_INPUT);
+            if (document.activeElement === input) input.blur();
+            input.focus({ preventScroll: true });
         }
+    },
+
+    resetMobileKeyboard() {
+        if (!isTouchDevice) return;
+
+        if (UI.virtualKeyboardActive() || UI.imeComposing) {
+            UI.keyboardInputTarget?.blur();
+        }
+        if (UI.imeComposing) {
+            // Some browsers suspend the page without ending composition.
+            UI.imeComposing = false;
+            UI.keyboardinputReset(UI.keyboardInputTarget);
+            UI.hideImePreedit();
+        }
+        UI.updateMobileKeyboard();
     },
 
     onKeyboardInputFocus(event) {
-        document.getElementById('noVNC_keyboard_button')
-            .classList.toggle("noVNC_selected", event.target.inputMode === 'text');
+        if (UI.imeCommitTimer !== null) UI.keyInput({ target: UI.keyboardInputTarget });
+        if (event.target !== UI.keyboardInputTarget || UI.isMobileKeyboardInput(event.target)) {
+            if (UI.imeComposing) {
+                UI.imeComposing = false;
+                UI.hideImePreedit();
+            }
+            UI.keyboardinputReset(event.target);
+        }
         if (UI.rfb) {
             UI.rfb.focusOnClick = false;
         }
-        UI.updateFloatingKeyboard();
+        // Older WebKit versions don't consistently dispatch selectionchange
+        // for the spacebar trackpad. Observe the caret while it has focus.
+        if (UI.mobileCaretActive(event.target)) {
+            UI.mobileCaretTimer = setInterval(UI.syncMobileCaret, 60);
+        }
     },
 
-    onKeyboardInputBlur(event) {
-        event.target.inputMode = '';
+    onKeyboardInputBlur() {
+        clearInterval(UI.mobileCaretTimer);
+        UI.mobileCaretTimer = null;
         document.getElementById('noVNC_keyboard_button')
             .classList.remove("noVNC_selected");
         if (UI.rfb) {
@@ -2704,12 +2851,7 @@ const UI = {
     },
 
     keepVirtualKeyboard(event) {
-        const input = document.getElementById('noVNC_keyboardinput');
-
-        // Only prevent focus change if the virtual keyboard is active
-        if (document.activeElement != input) {
-            return;
-        }
+        if (document.activeElement !== UI.keyboardInputTarget) return;
 
         // Only allow focus to move to other elements that need
         // focus to function properly
@@ -2735,19 +2877,49 @@ const UI = {
         event.preventDefault();
     },
 
-    keyboardinputReset() {
-        const kbi = document.getElementById('noVNC_keyboardinput');
-        kbi.value = new Array(UI.defaultKeyboardinputLen).join("_");
-        UI.lastKeyboardinput = kbi.value;
+    mobileCaretActive(input) {
+        // iPads can identify as Macs when Safari requests the desktop site.
+        return UI.isMobileKeyboardInput(input) && (isIOS() || (isMac() && navigator.maxTouchPoints > 1));
+    },
+
+    keyboardinputReset(input = document.getElementById(HARDWARE_INPUT)) {
+        UI.keyboardInputTarget = input;
+        UI.discardMobileComposition = false;
+        const nativeCaret = UI.mobileCaretActive(input);
+        input.value = nativeCaret ? MOBILE_CARET_BUFFER : '_'.repeat(UI.defaultKeyboardinputLen - 1);
+        UI.lastKeyboardinput = input.value;
+        UI.mobileCaretPosition = MOBILE_CARET_CENTER;
+        const position = nativeCaret ? MOBILE_CARET_CENTER : input.value.length;
+        input.setSelectionRange(position, position);
+    },
+
+    syncMobileCaret() {
+        const input = UI.keyboardInputTarget;
+        if (!UI.mobileKeyboardOpen || !UI.virtualKeyboardActive() || !UI.mobileCaretActive(input) ||
+            !UI.connected || !UI.rfb || UI.rfb.viewOnly || UI.imeComposing ||
+            UI.imeCommitTimer !== null || input.value !== UI.lastKeyboardinput ||
+            input.selectionStart !== input.selectionEnd || input.selectionEnd === UI.mobileCaretPosition) return;
+
+        // The iOS spacebar trackpad moves the native selection without
+        // typing a key. Translate its movement across the placeholder lines.
+        const from = input.value.slice(0, UI.mobileCaretPosition).split('\n');
+        const to = input.value.slice(0, input.selectionEnd).split('\n');
+        UI.mobileCaretPosition = input.selectionEnd;
+        const rows = to.length - from.length;
+        const columns = [...to.at(-1)].length - [...from.at(-1)].length;
+        const verticalKey = UI.mobileKeys[rows < 0 ? 'up' : 'down'];
+        const horizontalKey = UI.mobileKeys[columns < 0 ? 'left' : 'right'];
+        for (let i = 0; i < Math.abs(rows); i++) UI.sendKeyPaced(...verticalKey);
+        for (let i = 0; i < Math.abs(columns); i++) UI.sendKeyPaced(...horizontalKey);
     },
 
     keyEvent(keysym, code, down, numlock = null, capslock = null) {
-        if (!UI.rfb) return;
+        if (!UI.rfb || (!UI.connected && UI.virtualKeyboardActive())) return;
 
         // A key pressed immediately after committing must follow that text,
         // even if the browser has not run the compositionend fallback yet.
         if (UI.imeCommitTimer !== null) {
-            UI.keyInput({ target: document.getElementById('noVNC_keyboardinput') });
+            UI.keyInput({ target: UI.keyboardInputTarget });
         }
 
         // Paced as well, so keys can't overtake text still being sent
@@ -2849,71 +3021,89 @@ const UI = {
     // sending keyCodes in the normal keyboard events when using on screen keyboards.
     keyInput(event) {
 
-        if (!UI.rfb || UI.rfb.viewOnly) return;
+        if (event.target !== UI.keyboardInputTarget) return;
 
         // Wait for committed text. The composition state also covers browsers
         // that omit isComposing or clear it before compositionend.
         if (UI.imeComposing || event.isComposing) return;
         clearTimeout(UI.imeCommitTimer);
         UI.imeCommitTimer = null;
+        if (UI.isMobileKeyboardInput(event.target) && (!UI.connected || UI.discardMobileComposition)) {
+            UI.keyboardinputReset(event.target);
+            return;
+        }
+        if (!UI.rfb || UI.rfb.viewOnly) return;
 
         const newValue = event.target.value;
 
         if (!UI.lastKeyboardinput) {
-            UI.keyboardinputReset();
+            UI.keyboardinputReset(event.target);
         }
         const oldValue = UI.lastKeyboardinput;
-
-        let newLen;
-        try {
-            // Try to check caret position since whitespace at the end
-            // will not be considered by value.length in some browsers
-            newLen = Math.max(event.target.selectionStart, newValue.length);
-        } catch (err) {
-            // selectionStart is undefined in Google Chrome
-            newLen = newValue.length;
-        }
+        if (newValue === oldValue) return;
 
         // Compare the old string with the new to account for
         // text-corrections. Compare code points so a shared high surrogate
         // in two different emoji cannot split the replacement character.
         const oldChars = [...oldValue];
         const newChars = [...newValue];
+        const nativeCaret = UI.mobileCaretActive(event.target);
+        const oldCaret = nativeCaret ? [...oldValue.slice(0, UI.mobileCaretPosition)].length : oldChars.length;
+        const newCaret = nativeCaret ? [...newValue.slice(0, event.target.selectionEnd)].length : newChars.length;
         let unchanged = 0;
-        while (unchanged < Math.min(oldChars.length, newChars.length) &&
+        while (unchanged < Math.min(oldCaret, newCaret) &&
                oldChars[unchanged] === newChars[unchanged]) {
             unchanged++;
+        }
+        // The Apple trackpad can leave text on both sides of the caret.
+        // Preserve the common suffix. Bound it by the caret so repeated
+        // characters in the placeholder still edit on the correct side.
+        let unchangedTail = 0;
+        while (unchangedTail < Math.min(oldChars.length - oldCaret, newChars.length - newCaret) &&
+               oldChars[oldChars.length - 1 - unchangedTail] === newChars[newChars.length - 1 - unchangedTail]) {
+            unchangedTail++;
         }
 
         // Send the key events, per character rather than per UTF-16 code
         // unit so that emoji and other astral characters arrive intact
-        for (let i = unchanged; i < oldChars.length; i++) {
+        for (let i = unchanged; i < oldCaret; i++) {
             UI.sendKeyPaced(KeyTable.XK_BackSpace, "Backspace");
         }
-        const inserted = newChars.slice(unchanged);
+        for (let i = oldCaret; i < oldChars.length - unchangedTail; i++) {
+            UI.sendKeyPaced(KeyTable.XK_Delete, "Delete");
+        }
+        const inserted = newChars.slice(unchanged, newChars.length - unchangedTail);
         if (inserted.some(ch => ch.codePointAt(0) > 0xff)) {
             UI.sendTextPaced(inserted.join(''));
         } else {
             for (const ch of inserted) {
-                UI.sendKeyPaced(keysyms.lookup(ch.codePointAt(0)));
+                if (ch === '\n') {
+                    UI.sendKeyPaced(KeyTable.XK_Return, 'Enter');
+                } else {
+                    UI.sendKeyPaced(keysyms.lookup(ch.codePointAt(0)));
+                }
             }
         }
 
-        if (inserted.length || oldChars.length > unchanged) UI.releaseStickyKeys();
+        if (inserted.length || oldChars.length > unchanged + unchangedTail) UI.releaseStickyKeys();
+
+        if (nativeCaret) {
+            UI.mobileCaretPosition = event.target.selectionEnd;
+            UI.lastKeyboardinput = newValue;
+            if (Math.abs(newValue.length - MOBILE_CARET_BUFFER.length) > UI.defaultKeyboardinputLen) {
+                UI.keyboardinputReset(event.target);
+            }
+            return;
+        }
 
         // Control the text content length in the keyboardinput element
+        const newLen = Math.max(event.target.selectionStart ?? 0, newValue.length);
         if (newLen > 2 * UI.defaultKeyboardinputLen) {
-            UI.keyboardinputReset();
+            UI.keyboardinputReset(event.target);
         } else if (newLen < 1) {
             // There always have to be some text in the keyboardinput
             // element with which backspace can interact.
-            UI.keyboardinputReset();
-            if (UI.virtualKeyboardActive()) {
-                // The Android keyboard needs a new focus event to recognize
-                // text added to the field. Refocus outside the input handler.
-                event.target.blur();
-                setTimeout(UI.showVirtualKeyboard, 0);
-            }
+            UI.keyboardinputReset(event.target);
         } else {
             UI.lastKeyboardinput = newValue;
         }
@@ -2934,7 +3124,7 @@ const UI = {
         if (!UI.rfb.viewOnly && UI.virtualKeyboardActive()) return;
 
         if (UI.imeInputActive()) {
-            const input = document.getElementById('noVNC_keyboardinput');
+            const input = document.getElementById(HARDWARE_INPUT);
             // Let the browser compose hardware keyboard input while keeping
             // the on-screen keyboard closed until the user opens it.
             input.inputMode = isTouchDevice ? 'none' : '';
@@ -2951,7 +3141,7 @@ const UI = {
 
     updateMacShortcuts() {
         const enabled = UI.getSetting('mac_shortcuts');
-        if (UI.touchKeyboard) UI.touchKeyboard.macShortcuts = enabled;
+        for (const keyboard of UI.inputKeyboards ?? []) keyboard.macShortcuts = enabled;
         if (UI.rfb) UI.rfb.macShortcuts = enabled;
     },
 
@@ -3009,7 +3199,7 @@ const UI = {
         const input = document.getElementById('noVNC_keyboardinput');
 
         document.documentElement.classList.toggle('noVNC_ime_input', active);
-        UI.rfb.focusOnClick = document.activeElement !== input;
+        UI.rfb.focusOnClick = document.activeElement !== input && !UI.virtualKeyboardActive();
         if (!active) {
             UI.hideImePreedit();
         }
@@ -3024,7 +3214,7 @@ const UI = {
     // focus (also when returning to this window), but with IME input the
     // keyboardinput element has the focus instead
     async imeInputFocus() {
-        if (!UI.imeInputActive()) return;
+        if (!UI.imeInputActive() || (!UI.connected && UI.virtualKeyboardActive())) return;
         const rfb = UI.rfb;
         const revision = UI.textInputRevision;
         if (await browserAsyncClipboardSupport() !== 'available') return;
@@ -3063,21 +3253,25 @@ const UI = {
     // window stays where the user clicked instead of drifting with the
     // hidden text's scroll offset
     imePinCaret() {
-        const input = document.getElementById('noVNC_keyboardinput');
+        const input = UI.keyboardInputTarget;
+        if (UI.mobileCaretActive(input)) return;
         input.scrollTop = 0;
         input.scrollLeft = input.scrollWidth;
     },
 
     imeCompositionStart(event) {
+        if (event.target !== UI.keyboardInputTarget) return;
         if (UI.imeCommitTimer !== null) {
             UI.keyInput(event);
         }
         UI.imeComposing = true;
+        UI.discardMobileComposition = UI.isMobileKeyboardInput(event.target) && !UI.connected;
         UI.imeCompositionUpdate(event);
     },
 
     imeCompositionUpdate(event) {
-        if (!UI.imeInputActive()) return;
+        if (!UI.imeInputActive() || UI.discardMobileComposition ||
+            event.target !== UI.keyboardInputTarget) return;
 
         const input = document.getElementById('noVNC_keyboardinput');
         const preedit = document.getElementById('noVNC_ime_preedit');
@@ -3089,6 +3283,7 @@ const UI = {
     },
 
     imeCompositionEnd(event) {
+        if (event.target !== UI.keyboardInputTarget) return;
         UI.imeComposing = false;
         UI.hideImePreedit();
         // Browsers differ on whether the final value and input event precede
@@ -3208,14 +3403,14 @@ const UI = {
 
         // Hide input related buttons in view only mode
         if (UI.rfb.viewOnly) {
-            document.getElementById('noVNC_keyboard_button')
+            document.getElementById('noVNC_keyboard_control')
                 .classList.add('noVNC_hidden');
             document.getElementById('noVNC_toggle_extra_keys_button')
                 .classList.add('noVNC_hidden');
             document.getElementById('noVNC_clipboard_button')
                 .classList.add('noVNC_hidden');
         } else {
-            document.getElementById('noVNC_keyboard_button')
+            document.getElementById('noVNC_keyboard_control')
                 .classList.remove('noVNC_hidden');
             document.getElementById('noVNC_toggle_extra_keys_button')
                 .classList.remove('noVNC_hidden');

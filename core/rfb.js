@@ -12,7 +12,7 @@ import * as Log from './util/logging.js';
 import { encodeUTF8, decodeUTF8 } from './util/strings.js';
 import { dragThreshold, supportsWebCodecsH264Decode } from './util/browser.js';
 import { clientToElement } from './util/element.js';
-import { setCapture } from './util/events.js';
+import { setCapture, releaseCapture } from './util/events.js';
 import EventTargetMixin from './util/eventtarget.js';
 import Display from "./display.js";
 import AsyncClipboard from "./clipboard.js";
@@ -41,6 +41,8 @@ import H264Decoder from "./decoders/h264.js";
 
 // How many seconds to wait for a disconnect to finish
 const DISCONNECT_TIMEOUT = 3;
+const CONNECTION_CHECK_TIMEOUT = 5000;
+const CONNECTION_CHECK_PREFIX = "novnc-check:";
 const DEFAULT_BACKGROUND = 'rgb(40, 40, 40)';
 
 // Minimum wait (ms) between two mouse moves
@@ -144,6 +146,8 @@ export default class RFB extends EventTargetMixin {
         this._capabilities = { power: false };
 
         this._supportsFence = false;
+        this._connectionCheckId = 0;
+        this._connectionCheckTimer = null;
 
         this._supportsContinuousUpdates = false;
         this._enabledContinuousUpdates = false;
@@ -213,6 +217,7 @@ export default class RFB extends EventTargetMixin {
             focusCanvas: this._focusCanvas.bind(this),
             handleResize: this._handleResize.bind(this),
             handleMouse: this._handleMouse.bind(this),
+            cancelMouse: this._cancelMouse.bind(this),
             handleWheel: this._handleWheel.bind(this),
             handleGesture: this._handleGesture.bind(this),
             handleRSAAESCredentialsRequired: this._handleRSAAESCredentialsRequired.bind(this),
@@ -606,6 +611,28 @@ export default class RFB extends EventTargetMixin {
         }
     }
 
+    // A suspended browser may still report an open socket after its
+    // network path has gone away. Verify it with a round trip to the server.
+    checkConnection() {
+        if (this._rfbConnectionState !== 'connected') return;
+        if (this._sock.readyState !== 'open') {
+            this._fail("Connection is no longer open");
+            return;
+        }
+        if (!this._supportsFence || this._connectionCheckTimer !== null) return;
+
+        const payload = CONNECTION_CHECK_PREFIX + ++this._connectionCheckId;
+        this._connectionCheckTimer = setTimeout(() => {
+            this._fail("Connection check timed out");
+        }, CONNECTION_CHECK_TIMEOUT);
+        RFB.messages.clientFence(this._sock, 1 << 31, payload);
+    }
+
+    cancelConnectionCheck() {
+        clearTimeout(this._connectionCheckTimer);
+        this._connectionCheckTimer = null;
+    }
+
     approveServer() {
         if (this._rfbRSAAESAuthenticationState !== null) {
             this._rfbRSAAESAuthenticationState.approveServer();
@@ -842,6 +869,8 @@ export default class RFB extends EventTargetMixin {
     }
 
     _disconnect() {
+        this.cancelConnectionCheck();
+        if (document.captureElement === this._canvas) releaseCapture();
         clearTimeout(this._motionTimer);
         this._motionTimer = null;
         this._motionActive = false;
@@ -1454,7 +1483,7 @@ export default class RFB extends EventTargetMixin {
                     }
                 }
                 if (down) {
-                    setCapture(this._canvas);
+                    setCapture(this._canvas, this._eventHandlers.cancelMouse);
                 }
                 this._handleMouseButton(pos.x, pos.y, bmask);
                 break;
@@ -1485,6 +1514,17 @@ export default class RFB extends EventTargetMixin {
 
         this._mouseButtonMask = bmask;
         this._sendMouse(x, y, this._mouseButtonMask);
+    }
+
+    _cancelMouse() {
+        this._viewportDragging = false;
+        if (!this._mouseButtonMask) return;
+
+        this._mouseButtonMask = 0;
+        const pointer = this._remotePointer;
+        if (pointer && this._rfbConnectionState === 'connected' && !this._viewOnly) {
+            RFB.messages.pointerEvent(this._sock, pointer.x, pointer.y, 0);
+        }
     }
 
     _handleMouseMove(x, y) {
@@ -3158,6 +3198,12 @@ export default class RFB extends EventTargetMixin {
          */
 
         if (!(flags & (1<<31))) {
+            if (this._connectionCheckId && payload.startsWith(CONNECTION_CHECK_PREFIX)) {
+                if (payload === CONNECTION_CHECK_PREFIX + this._connectionCheckId) {
+                    this.cancelConnectionCheck();
+                }
+                return true;
+            }
             return this._fail("Unexpected fence response");
         }
 

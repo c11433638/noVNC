@@ -718,8 +718,13 @@ html {
 }
 
 /* noVNC Touch Device only buttons */
-:root:not(.noVNC_connected) #noVNC_keyboard_button,
-:root:not(.noVNC_connected) #noVNC_floating_keyboard {
+#noVNC_keyboard_control {
+    display: flex;
+    flex: none;
+    position: relative;
+}
+:root:not(.noVNC_connected) #noVNC_keyboard_control:not(:focus-within),
+#noVNC_keyboard_control.noVNC_hidden {
     display: none;
 }
 @media not all and (any-pointer: coarse) {
@@ -727,7 +732,7 @@ html {
               keyboards available. Hopefully we can get a media query
               for this:
               https://github.com/w3c/csswg-drafts/issues/3871 */
-    :root.noVNC_connected #noVNC_keyboard_button {
+    #noVNC_keyboard_control {
         display: none;
     }
 }
@@ -1003,6 +1008,7 @@ html {
     display: flex;
     opacity: 0;
     visibility: hidden;
+    pointer-events: none;
 
     position: fixed;
     top: 0;
@@ -1025,6 +1031,7 @@ html {
 :root.noVNC_reconnecting #noVNC_transition {
     opacity: 1;
     visibility: visible;
+    pointer-events: auto;
 }
 :root:not(.noVNC_reconnecting) #noVNC_cancel_reconnect_button {
     display: none;
@@ -1143,6 +1150,62 @@ html {
     ime-mode: auto;
 }
 
+.noVNC_native_keyboardinput {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    resize: none;
+    overflow: hidden;
+    scrollbar-gutter: auto;
+    scrollbar-width: none;
+    font: 16px/20px monospace;
+    white-space: pre;
+    background: transparent;
+    color: transparent;
+    caret-color: transparent;
+    user-select: text;
+    -webkit-user-select: text;
+    touch-action: manipulation;
+}
+
+.noVNC_native_keyboardinput::selection {
+    background: transparent;
+    color: transparent;
+}
+
+#noVNC_toolbar_keyboardinput {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+}
+
+/* The toolbar transform otherwise traps its fixed editor inside the bar. */
+:root.noVNC_keyboard_open #noVNC_control_bar_anchor {
+    transform: none;
+}
+
+/* Move only after the keyboard is visible. Keep the same editor focused
+   and give the iOS spacebar trackpad room to move its native caret. */
+:root.noVNC_keyboard_open :is(#noVNC_floating_keyboard, #noVNC_toolbar_keyboardinput):focus {
+    position: fixed;
+    inset: env(safe-area-inset-top, 0px) auto auto env(safe-area-inset-left, 0px);
+    width: min(90vw, 32rem);
+    height: 96px;
+    padding: 0;
+    border: 0;
+    outline: none;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    pointer-events: none;
+}
+
+#noVNC_keyboard_button {
+    touch-action: manipulation;
+}
+
 #noVNC_ime_preedit {
     display: none;
     position: fixed;
@@ -1174,9 +1237,13 @@ html {
     padding: 10px;
     border: 1px solid white;
     border-radius: 50%;
-    background: var(--novnc-blue);
+    background: var(--novnc-blue) url("../images/keyboard.svg") center / 26px no-repeat;
     box-shadow: 0 2px 8px #0008;
     touch-action: manipulation;
+}
+
+:root:is(.noVNC_reconnecting, .noVNC_connecting) #noVNC_floating_keyboard {
+    z-index: 51;
 }
 
 /* Extra keys above the on-screen keyboard */
