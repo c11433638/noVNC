@@ -52,8 +52,8 @@ class X11TextInput:
         self.display = None
 
     def send(self, text):
-        # Reserve an unused, released key. Explicit remapping avoids TigerVNC's
-        # small, non-reclaimable pool of dynamically allocated Unicode keys.
+        # Prefer unused, released keycodes. TigerVNC can permanently map every
+        # spare keycode to Unicode when other clients send character keysyms.
         values = [ctypes.c_int() for _ in range(4)]
         if not self.xtest.XTestQueryExtension(self.display, *(ctypes.byref(value) for value in values)):
             raise TextInputUnavailable()
@@ -66,17 +66,31 @@ class X11TextInput:
             raise TextInputUnavailable()
         pressed = ctypes.create_string_buffer(32)
         self.x11.XQueryKeymap(self.display, pressed)
+        unused = {}
+        unicode_keys = {}
         try:
             # Highest first: those are the least likely to be bound later.
-            codes = [code for code in range(maximum.value, minimum.value - 1, -1)
-                     if not pressed.raw[code // 8] & (1 << (code % 8)) and
-                     not any(mapping[(code - minimum.value) * width.value + offset]
-                             for offset in range(width.value))][:BATCH_KEYS]
+            for code in range(maximum.value, minimum.value - 1, -1):
+                if pressed.raw[code // 8] & (1 << (code % 8)):
+                    continue
+                start = (code - minimum.value) * width.value
+                original = tuple(mapping[start:start + width.value])
+                if not any(original):
+                    unused[code] = original
+                elif code >= 128 and original[0] >> 24 == 1 and all(
+                        symbol in (0, original[0]) for symbol in original):
+                    # Dynamically allocated TigerVNC keys repeat one Unicode
+                    # symbol across their levels. Keep the mapping to restore it.
+                    unicode_keys[code] = original
         finally:
             self.x11.XFree(mapping)
+        codes = list(unused)[:BATCH_KEYS]
+        if not codes:
+            codes = list(unicode_keys)[:BATCH_KEYS]
         if not codes:
             raise TextInputUnavailable()
-        symbols = (ctypes.c_ulong * width.value)()
+        symbols_type = ctypes.c_ulong * width.value
+        symbols = symbols_type()
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         try:
             position = 0
@@ -109,9 +123,8 @@ class X11TextInput:
                 time.sleep(MAPPING_DELAY + KEY_DELAY * (end - position))
                 position = end
         finally:
-            symbols[0] = 0
-            if width.value > 1:
-                symbols[1] = 0
+            originals = unused or unicode_keys
             for code in codes:
-                self.x11.XChangeKeyboardMapping(self.display, code, width.value, symbols, 1)
+                self.x11.XChangeKeyboardMapping(self.display, code, width.value,
+                                                symbols_type(*originals[code]), 1)
             self.x11.XSync(self.display, 0)
