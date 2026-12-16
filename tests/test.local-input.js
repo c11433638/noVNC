@@ -656,7 +656,7 @@ describe('Local input method', function () {
                 input.value = baseline + '你好';
                 UI.keyInput({ target: input, isComposing: false });
             }
-            UI.imeCompositionEnd({ target: input });
+            UI.imeCompositionEnd({ target: input, data: '你好' });
             if (!finalInputBeforeEnd) {
                 input.value = baseline + '你好';
                 UI.keyInput({ target: input, isComposing: false });
@@ -669,12 +669,19 @@ describe('Local input method', function () {
 
     it('should send a composition without a final input event before the next key', function () {
         UI.imeCompositionStart({ target: input, data: '' });
-        input.value += '你好';
-        UI.imeCompositionEnd({ target: input });
+        UI.imeCompositionEnd({ target: input, data: '你好' });
         UI.keyEvent(KeyTable.XK_Return, 'Enter', true);
         clock.tick(UI.pacedKeyDelay * 2);
 
         expect(sentKeysyms()).to.deep.equal([...symbols('你好'), KeyTable.XK_Return]);
+    });
+
+    it('should send a commit reported only by compositionend', function () {
+        UI.imeCompositionStart({ target: input, data: '' });
+        UI.imeCompositionEnd({ target: input, data: '你好' });
+        clock.tick(UI.pacedKeyDelay * 2);
+
+        expect(sentKeysyms()).to.deep.equal(symbols('你好'));
     });
 
     it('should cancel composition without deleting remote text', function () {

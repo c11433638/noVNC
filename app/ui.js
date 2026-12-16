@@ -101,6 +101,7 @@ const UI = {
     defaultKeyboardinputLen: 100,
     imeComposing: false,
     imeCommitTimer: null,
+    imeCommitText: '',
     discardMobileComposition: false,
 
     pacedKeys: [],
@@ -2236,6 +2237,7 @@ const UI = {
         } else {
             clearTimeout(UI.imeCommitTimer);
             UI.imeCommitTimer = null;
+            UI.imeCommitText = '';
             UI.imeComposing = false;
             UI.keyboardinputReset(mobileInput ?? undefined);
         }
@@ -3026,14 +3028,22 @@ const UI = {
         // Wait for committed text. The composition state also covers browsers
         // that omit isComposing or clear it before compositionend.
         if (UI.imeComposing || event.isComposing) return;
+        const commitText = UI.imeCommitTimer !== null ? UI.imeCommitText : '';
         clearTimeout(UI.imeCommitTimer);
         UI.imeCommitTimer = null;
+        UI.imeCommitText = '';
         if (UI.isMobileKeyboardInput(event.target) && (!UI.connected || UI.discardMobileComposition)) {
             UI.keyboardinputReset(event.target);
             return;
         }
         if (!UI.rfb || UI.rfb.viewOnly) return;
 
+        // Some input methods report the commit only through compositionend.
+        // Reuse the normal input diff when the browser left the value intact.
+        if (commitText && event.target.value === UI.lastKeyboardinput) {
+            const { selectionStart, selectionEnd } = event.target;
+            event.target.setRangeText(commitText, selectionStart, selectionEnd, 'end');
+        }
         const newValue = event.target.value;
 
         if (!UI.lastKeyboardinput) {
@@ -3289,10 +3299,8 @@ const UI = {
         // Browsers differ on whether the final value and input event precede
         // or follow compositionend. Prefer the final input event, with a
         // fallback for input methods that only emit compositionend.
-        UI.imeCommitTimer = setTimeout(() => {
-            UI.imeCommitTimer = null;
-            UI.keyInput(event);
-        }, 0);
+        UI.imeCommitText = event.data || '';
+        UI.imeCommitTimer = setTimeout(() => UI.keyInput(event), 0);
     },
 
     hideImePreedit() {
