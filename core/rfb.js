@@ -151,6 +151,7 @@ export default class RFB extends EventTargetMixin {
 
         this._supportsContinuousUpdates = false;
         this._enabledContinuousUpdates = false;
+        this._updatesPaused = false;
 
         this._supportsSetDesktopSize = false;
         this._screenID = 0;
@@ -592,9 +593,31 @@ export default class RFB extends EventTargetMixin {
         if (this._rfbConnectionState !== 'connected') return;
 
         this._sendEncodings();
-        if (!enabled) {
+        if (!enabled && !this._updatesPaused) {
             // Replace any grayscale JPEGs already on the screen.
             RFB.messages.fbUpdateRequest(this._sock, false, 0, 0,
+                                         this._fbWidth, this._fbHeight);
+        }
+    }
+
+    get updatesPaused() { return this._updatesPaused; }
+    set updatesPaused(paused) {
+        paused = !!paused;
+        if (this._updatesPaused === paused) return;
+        this._updatesPaused = paused;
+
+        if (this._rfbConnectionState !== 'connected') return;
+
+        if (paused) {
+            if (this._enabledContinuousUpdates) {
+                this._enabledContinuousUpdates = false;
+                RFB.messages.enableContinuousUpdates(this._sock, false, 0, 0, 0, 0);
+            }
+        } else if (this._supportsContinuousUpdates) {
+            this._enabledContinuousUpdates = true;
+            this._updateContinuousUpdates();
+        } else {
+            RFB.messages.fbUpdateRequest(this._sock, true, 0, 0,
                                          this._fbWidth, this._fbHeight);
         }
     }
@@ -3254,7 +3277,7 @@ export default class RFB extends EventTargetMixin {
         switch (msgType) {
             case 0:  // FramebufferUpdate
                 ret = this._framebufferUpdate();
-                if (ret && !this._enabledContinuousUpdates) {
+                if (ret && !this._enabledContinuousUpdates && !this._updatesPaused) {
                     RFB.messages.fbUpdateRequest(this._sock, true, 0, 0,
                                                  this._fbWidth, this._fbHeight);
                 }
@@ -3276,14 +3299,14 @@ export default class RFB extends EventTargetMixin {
             case 150: // EndOfContinuousUpdates
                 first = !this._supportsContinuousUpdates;
                 this._supportsContinuousUpdates = true;
-                this._enabledContinuousUpdates = false;
                 if (first) {
-                    this._enabledContinuousUpdates = true;
-                    this._updateContinuousUpdates();
-                    Log.Info("Enabling continuous updates.");
-                } else {
-                    // FIXME: We need to send a framebufferupdaterequest here
-                    // if we add support for turning off continuous updates
+                    if (!this._updatesPaused) {
+                        this._enabledContinuousUpdates = true;
+                        this._updateContinuousUpdates();
+                        Log.Info("Enabling continuous updates.");
+                    }
+                } else if (this._updatesPaused) {
+                    this._enabledContinuousUpdates = false;
                 }
                 return true;
 
@@ -3691,7 +3714,7 @@ export default class RFB extends EventTargetMixin {
     }
 
     _updateContinuousUpdates() {
-        if (!this._enabledContinuousUpdates) { return; }
+        if (!this._enabledContinuousUpdates || this._updatesPaused) { return; }
 
         RFB.messages.enableContinuousUpdates(this._sock, true, 0, 0,
                                              this._fbWidth, this._fbHeight);

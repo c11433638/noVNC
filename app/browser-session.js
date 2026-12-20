@@ -72,6 +72,10 @@ function closeSocket() {
     }
 }
 
+export function closeInputSocket() {
+    closeSocket();
+}
+
 function openSocket() {
     if (socket || typeof WebSocket === 'undefined' ||
         Date.now() - socketFailed < SOCKET_RETRY) {

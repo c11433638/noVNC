@@ -29,6 +29,7 @@ const FALLBACK_TIMEOUT = 4000;
 const RECONNECT_DELAY = 1000;
 const MAX_RECONNECT_DELAY = 30000;
 const RECONNECT_TIMEOUT = 15000;
+const BACKGROUND_DISCONNECT_DELAY = 3 * 60 * 1000;
 const LOW_BANDWIDTH_SIZE = { w: 1600, h: 900 };
 const HARDWARE_INPUT = 'noVNC_keyboardinput';
 const FLOATING_INPUT = 'noVNC_floating_keyboard';
@@ -115,6 +116,9 @@ const UI = {
     reconnectCallback: null,
     reconnectPassword: null,
     reconnectAttempts: 0,
+    backgroundDisconnectTimer: null,
+    backgroundHiddenAt: null,
+    backgroundDisconnected: false,
     connectionTimeout: null,
     connectionTimedOut: false,
     fallbackURL: null,
@@ -627,17 +631,17 @@ const UI = {
 
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) {
-                UI.pauseMobileSession();
+                UI.pauseBackgroundSession();
             } else {
-                UI.resumeMobileSession();
+                UI.resumeBackgroundSession();
                 if (UI.connected) UI.fitRemoteWindows();
             }
         });
-        window.addEventListener('pagehide', UI.pauseMobileSession);
+        window.addEventListener('pagehide', UI.pauseBackgroundSession);
         window.addEventListener('pageshow', (event) => {
-            if (event.persisted) UI.resumeMobileSession();
+            if (event.persisted) UI.resumeBackgroundSession();
         });
-        window.addEventListener('online', UI.resumeMobileSession);
+        window.addEventListener('online', UI.resumeBackgroundSession);
     },
 
     addClipboardHandlers() {
@@ -1967,6 +1971,9 @@ const UI = {
             return;
         }
 
+        UI.clearBackgroundTimer();
+        UI.backgroundDisconnected = false;
+
         const host = UI.getSetting('host');
         const port = UI.getSetting('port');
         const path = UI.getSetting('path');
@@ -2105,6 +2112,8 @@ const UI = {
     },
 
     disconnect() {
+        UI.clearBackgroundTimer();
+        UI.backgroundDisconnected = false;
         UI.inhibitReconnect = true;
         UI.stopConnectionFallback();
         UI.connected = false;
@@ -2112,18 +2121,64 @@ const UI = {
         UI.rfb.disconnect();
     },
 
-    pauseMobileSession() {
-        if (!isTouchDevice) return;
-        UI.rfb?.cancelConnectionCheck();
-        UI.resetMobileKeyboard();
+    clearBackgroundTimer() {
+        clearTimeout(UI.backgroundDisconnectTimer);
+        UI.backgroundDisconnectTimer = null;
+        UI.backgroundHiddenAt = null;
     },
 
-    resumeMobileSession() {
-        if (!isTouchDevice || document.hidden) return;
-        UI.updateFloatingKeyboard();
-        if (UI.connected) {
+    pauseBackgroundSession() {
+        BrowserSession.closeInputSocket();
+        clearTimeout(UI.lineTimer);
+        UI.lineTimer = null;
+
+        if (isTouchDevice) {
+            UI.rfb?.cancelConnectionCheck();
+            UI.resetMobileKeyboard();
+        }
+
+        if (UI.connected && UI.rfb) {
+            UI.rfb.updatesPaused = true;
+            UI.clipboardWatchRevision++;
+            if (UI.backgroundDisconnectTimer === null) {
+                UI.backgroundHiddenAt = Date.now();
+                UI.backgroundDisconnectTimer = setTimeout(
+                    UI.disconnectForBackground, BACKGROUND_DISCONNECT_DELAY);
+            }
+        }
+    },
+
+    disconnectForBackground() {
+        UI.clearBackgroundTimer();
+        if (!document.hidden || !UI.connected || !UI.rfb) return;
+        UI.backgroundDisconnected = true;
+        UI.inhibitReconnect = true;
+        UI.stopConnectionFallback();
+        UI.connected = false;
+        UI.updateVisualState('disconnecting');
+        UI.rfb.disconnect();
+    },
+
+    resumeBackgroundSession() {
+        if (document.hidden) return;
+        UI.clearBackgroundTimer();
+
+        if (isTouchDevice) {
+            UI.updateFloatingKeyboard();
+        }
+
+        if (UI.connected && UI.rfb) {
+            UI.rfb.updatesPaused = false;
+            if (UI.sameOriginConnection) UI.watchRemoteClipboard();
+            UI.updateLine();
             if (UI.getSetting('reconnect')) UI.rfb.checkConnection();
-            if (document.activeElement === document.body) UI.focusKeyboard();
+            if (isTouchDevice && document.activeElement === document.body) {
+                UI.focusKeyboard();
+            }
+        } else if (!UI.rfb && UI.backgroundDisconnected) {
+            UI.backgroundDisconnected = false;
+            UI.inhibitReconnect = false;
+            UI.connect(null, UI.reconnectPassword ?? null);
         } else if (!UI.rfb && UI.reconnectAttempts > 0) {
             // Timers may have been throttled or paused while in the background.
             UI.reconnect();
@@ -2140,11 +2195,13 @@ const UI = {
             return;
         }
 
-        if (isTouchDevice && (document.hidden || navigator.onLine === false)) return;
+        if (document.hidden || (isTouchDevice && navigator.onLine === false)) return;
         UI.connect(null, UI.reconnectPassword ?? null);
     },
 
     cancelReconnect() {
+        UI.clearBackgroundTimer();
+        UI.backgroundDisconnected = false;
         UI.inhibitReconnect = true;
         UI.reconnectAttempts = 0;
         if (UI.reconnectCallback !== null) {
@@ -2193,6 +2250,9 @@ const UI = {
                 UI.showStatus(_("Connected, but browser login could not be remembered."), 'warning');
             });
         }
+        if (document.hidden) {
+            UI.pauseBackgroundSession();
+        }
     },
 
     firstFrame() {
@@ -2208,6 +2268,8 @@ const UI = {
         // the server, we need to do it here as well since
         // UI.disconnect() won't be used in those cases.
         UI.connected = false;
+        UI.clearBackgroundTimer();
+        BrowserSession.closeInputSocket();
         UI.clipboardWatchRevision++;
         UI.hideClipboardNotice();
         const alternateURL = UI.fallbackURL;
@@ -2251,6 +2313,13 @@ const UI = {
             return;
         }
 
+        if (UI.backgroundDisconnected && !document.hidden) {
+            UI.backgroundDisconnected = false;
+            UI.inhibitReconnect = false;
+            UI.connect(null, UI.reconnectPassword ?? null);
+            return;
+        }
+
         const failed = UI.connectionTimedOut || !e.detail.clean;
         if (failed) {
             if (wasConnected) {
@@ -2283,6 +2352,8 @@ const UI = {
 
     securityFailed(e) {
         UI.stopConnectionFallback();
+        UI.clearBackgroundTimer();
+        UI.backgroundDisconnected = false;
         UI.inhibitReconnect = true;
         UI.reconnectAttempts = 0;
         UI.reconnectPassword = null;
@@ -3167,7 +3238,7 @@ const UI = {
         document.getElementById('noVNC_first_frame_hint').textContent =
             UI.connected && UI.firstFrameMs !== null ?
                 _("Time to first frame: %s ms").replace('%s', UI.firstFrameMs) : '';
-        if (!UI.connected || !UI.lineId ||
+        if (!UI.connected || !UI.lineId || document.hidden ||
             !document.getElementById('noVNC_settings').classList.contains('noVNC_open')) {
             hint.textContent = '';
             return;
