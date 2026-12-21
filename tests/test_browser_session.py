@@ -135,8 +135,21 @@ class BrowserSessionTests(unittest.TestCase):
                                ("vnc-response", {"challenge": list(range(16))}),
                                ("forget-browser", {})]:
             for headers in [{"Origin": "https://attacker.invalid"},
-                            {"Sec-Fetch-Site": "cross-site"}, {"X-NoVNC-Transfer": ""}]:
+                            {"Sec-Fetch-Site": "cross-site"}, {"X-NoVNC-Transfer": ""},
+                            {"Host": "backend:6990", "X-Forwarded-Host": "cas.example",
+                             "Origin": "https://attacker.invalid"}]:
                 self.assertEqual(self.request(endpoint, data, self.cookie, headers)[0], 403)
+
+    def test_forwarded_host_allows_reverse_proxied_origin(self):
+        with patch.object(gateway, "X11TextInput") as native:
+            status, data, _ = self.request(
+                "input-text", {"text": "中文"}, self.cookie,
+                headers={"Host": "backend.internal:6990",
+                         "X-Forwarded-Host": "cas.example, proxy.internal",
+                         "Origin": "https://cas.example"},
+            )
+        self.assertEqual((status, data), (200, {"typed": True}))
+        native.return_value.__enter__.return_value.send.assert_called_once_with("中文")
 
     def test_file_access_accepts_browser_session(self):
         self.assertEqual(self.request("list", cookie=self.cookie, method="GET")[0], 200)

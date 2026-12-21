@@ -739,8 +739,17 @@ class FileRequestHandler(ProxyRequestHandler):
         if self.headers.get("Sec-Fetch-Site") == "cross-site":
             raise APIError(403, "invalid_origin")
         origin = self.headers.get("Origin")
-        if origin and urlsplit(origin).netloc != self.headers.get("Host"):
-            raise APIError(403, "invalid_origin")
+        if origin:
+            # Reverse proxies and CDNs may rewrite Host to the backend address
+            # while forwarding the browser-facing host in X-Forwarded-Host.
+            hosts = set()
+            if host := self.headers.get("Host"):
+                hosts.add(host.strip().lower())
+            if forwarded := self.headers.get("X-Forwarded-Host"):
+                if first := forwarded.split(",", 1)[0].strip().lower():
+                    hosts.add(first)
+            if urlsplit(origin).netloc.lower() not in hosts:
+                raise APIError(403, "invalid_origin")
         if self.command in ("POST", "PUT"):
             if self.headers.get("X-NoVNC-Transfer") != "1":
                 raise APIError(403, "invalid_origin")
