@@ -5444,6 +5444,40 @@ describe('Remote Frame Buffer protocol client', function () {
             expect(client.qualityLevel).to.equal(newQuality);
             expect(RFB.messages.clientEncodings).to.have.been.calledOnce;
             expect(RFB.messages.clientEncodings.getCall(0).args[1]).to.include(encodings.pseudoEncodingQualityLevel0 + newQuality);
+            expect(RFB.messages.clientEncodings.getCall(0).args[1]).to.include(encodings.pseudoEncodingSubsamp1X);
+        });
+
+        it('should omit 4:4:4 subsampling at lower quality levels', function () {
+            client.qualityLevel = 6;
+            const list = RFB.messages.clientEncodings.lastCall.args[1];
+            expect(list).to.include(encodings.pseudoEncodingQualityLevel0 + 6);
+            expect(list).not.to.include(encodings.pseudoEncodingSubsamp1X);
+        });
+
+        it('should lower quality during motion and restore encodings when idle', function () {
+            const clock = sinon.useFakeTimers();
+            sinon.spy(RFB.messages, 'fbUpdateRequest');
+            try {
+                client.qualityLevel = 8;
+                client.dynamicQuality = true;
+                RFB.messages.clientEncodings.resetHistory();
+                RFB.messages.fbUpdateRequest.resetHistory();
+
+                client._noteMotion();
+                let list = RFB.messages.clientEncodings.lastCall.args[1];
+                expect(list).to.include(encodings.pseudoEncodingQualityLevel0 + RFB.motionQualityLevel);
+                expect(list).not.to.include(encodings.pseudoEncodingSubsamp1X);
+                expect(RFB.messages.fbUpdateRequest).not.to.have.been.called;
+
+                clock.tick(RFB.motionQualityDelay);
+                list = RFB.messages.clientEncodings.lastCall.args[1];
+                expect(list).to.include(encodings.pseudoEncodingQualityLevel0 + 8);
+                expect(list).to.include(encodings.pseudoEncodingSubsamp1X);
+                expect(RFB.messages.fbUpdateRequest).not.to.have.been.called;
+            } finally {
+                RFB.messages.fbUpdateRequest.restore();
+                clock.restore();
+            }
         });
 
         it('should not send clientEncodings if quality is the same', function () {

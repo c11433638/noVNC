@@ -1,7 +1,7 @@
 {
     "autoconnect": true,
-    "quality": 5,
-    "resize": "scale",
+    "quality": 6,
+    "resize": "remote",
     "desktop_size": "1920x1080",
     "reconnect": true,
     "reconnect_delay": 1000

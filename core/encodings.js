@@ -21,6 +21,7 @@ export const encodings = {
     pseudoEncodingQualityLevel9: -23,
     pseudoEncodingQualityLevel0: -32,
     // TightVNC/TigerVNC JPEG chrominance subsampling extension.
+    pseudoEncodingSubsamp1X: -768,
     pseudoEncodingSubsampGray: -765,
     pseudoEncodingDesktopSize: -223,
     pseudoEncodingLastRect: -224,

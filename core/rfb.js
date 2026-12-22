@@ -2928,14 +2928,16 @@ export default class RFB extends EventTargetMixin {
         encs.push(encodings.encodingRaw);
 
         // Psuedo-encoding settings
-        encs.push(encodings.pseudoEncodingQualityLevel0 +
-                  (this._fastMode ? 0 : this._motionActive ?
-                      Math.min(this._qualityLevel, RFB.motionQualityLevel) :
-                      this._qualityLevel));
+        const qualityLevel = this._fastMode ? 0 : this._motionActive ?
+            Math.min(this._qualityLevel, RFB.motionQualityLevel) :
+            this._qualityLevel;
+        encs.push(encodings.pseudoEncodingQualityLevel0 + qualityLevel);
         encs.push(encodings.pseudoEncodingCompressLevel0 +
                   (this._fastMode ? 6 : this._compressionLevel));
         if (this._fastMode) {
             encs.push(encodings.pseudoEncodingSubsampGray);
+        } else if (!this._motionActive && qualityLevel >= 8) {
+            encs.push(encodings.pseudoEncodingSubsamp1X);
         }
 
         encs.push(encodings.pseudoEncodingDesktopSize);
