@@ -10,6 +10,11 @@ if [[ -S "$runtime_dir/bus" ]]; then
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
 fi
 
+# Snaps have a home directory of their own and don't find ~/.Xauthority in there: without
+# this, programs started from the desktop (Chromium's web apps) can't open a window.
+export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+xhost "+si:localuser:$(id -un)" >/dev/null 2>&1 || true
+
 # Local input methods send committed text through noVNC.
 export GTK_IM_MODULE=xim
 export QT_IM_MODULE=xim
